@@ -27,12 +27,12 @@ fun getCurrentGitBranch(): String {
 
 android {
     namespace = "com.code4you.geodumb"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.code4you.geodumb"
         minSdk = 24
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 7
         versionName = "1.1.6b"
 
