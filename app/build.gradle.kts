@@ -33,7 +33,7 @@ android {
         applicationId = "com.code4you.geodumb"
         minSdk = 24
         targetSdk = 36
-        versionCode = 7
+        versionCode = 8
         versionName = "1.1.6b"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
