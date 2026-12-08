@@ -12,6 +12,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.code4you.geodumb.api.ApiService
+import com.code4you.geodumb.api.RetrofitClient
 import com.code4you.geodumb.api.NominatimApi
 import com.code4you.geodumb.data.MyPlace
 import kotlinx.coroutines.delay
@@ -27,13 +28,8 @@ class MyPlacesFragment : Fragment() {
     // ✅ Cache quartieri
     private val districtCache = mutableMapOf<String, String>()
 
-    // 🔹 Retrofit backend (tuo)
-    private val retrofit = Retrofit.Builder()
-        .baseUrl("https://api.citylog.cloud")
-        .addConverterFactory(GsonConverterFactory.create())
-        .build()
-
-    private val apiService = retrofit.create(ApiService::class.java)
+    // 🔹 Retrofit backend: base URL scelto da RetrofitClient (OffUrl), creato dopo l'inizializzazione
+    private lateinit var apiService: ApiService
 
     // 🔹 Retrofit NOMINATIM (separato)
     private val nominatimRetrofit = Retrofit.Builder()
@@ -61,6 +57,14 @@ class MyPlacesFragment : Fragment() {
 
     private fun fetchMyPlaces(useAuth: Boolean = false, authToken: String? = null) {
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
+            if (!::apiService.isInitialized) {
+                apiService = Retrofit.Builder()
+                    .baseUrl(RetrofitClient.getBaseUrl())
+                    .addConverterFactory(GsonConverterFactory.create())
+                    .build()
+                    .create(ApiService::class.java)
+            }
             try {
 
                 val response = if (useAuth && !authToken.isNullOrBlank()) {

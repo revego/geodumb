@@ -14,7 +14,8 @@ class HealthCheckService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         scope.launch {
-            val api = RetrofitClient.apiService  // ✅ così
+            RetrofitClient.awaitInitialized()
+            val api = RetrofitClient.apiService
             while (true) {
                 ServerHealthChecker.update(api)
                 delay(30000)

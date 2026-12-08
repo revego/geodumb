@@ -58,12 +58,7 @@ class PhotoDetailActivity : AppCompatActivity() {
 
         debugImageLists()
 
-        // Inizializza RetrofitClient
-        try {
-            RetrofitClient.initialize(this)
-        } catch (e: IllegalStateException) {
-            Log.d(TAG, "RetrofitClient già inizializzato")
-        }
+        // RetrofitClient è inizializzato in GeodumbApp; le chiamate API attendono awaitInitialized()
 
         // Recupera RecyclerView e TextView per lista vuota
         recyclerView = findViewById(R.id.recyclerView)
@@ -121,6 +116,7 @@ class PhotoDetailActivity : AppCompatActivity() {
     private fun loadMyReportFromServer() {
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 //recover only my complains
                 val response = RetrofitClient.apiService.getMySegnalazioni()
@@ -270,6 +266,7 @@ class PhotoDetailActivity : AppCompatActivity() {
     private fun deleteRecord() {
         recordId?.let { id ->
             lifecycleScope.launch {
+                RetrofitClient.awaitInitialized()
                 //showLoading(true)
 
                 try {

@@ -83,6 +83,7 @@ class SettingsFragment : Fragment(R.layout.fragment_settings) {
 
     private fun fetchAndApplyRateLimit() {
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.getRateLimit()
                 PrefsManager.setReportLimit(requireContext(), response.count)
@@ -101,6 +102,7 @@ class SettingsFragment : Fragment(R.layout.fragment_settings) {
 
     private fun fetchAndApplyRateLimit_() {
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.getRateLimit()
                 val count = response.count   // count è il limite massimo

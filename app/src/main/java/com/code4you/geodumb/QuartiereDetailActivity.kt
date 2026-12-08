@@ -68,6 +68,7 @@ class QuartiereDetailActivity : AppCompatActivity() {
 
     private fun loadSegnalazioni(quartiere: String) {
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val completaDeferred = async { RetrofitClient.apiService.getSegnalazioniByQuartiere(quartiere) }
                 val personaleDeferred = async {
@@ -124,6 +125,7 @@ class QuartiereDetailActivity : AppCompatActivity() {
 
     private fun loadSegnalazioni_(quartiere: String) {
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val completaDeferred = async { RetrofitClient.apiService.getSegnalazioniByQuartiere(quartiere) }
                 val personaleDeferred = async {

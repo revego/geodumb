@@ -117,6 +117,7 @@ class StatisticheQuartiereActivity : AppCompatActivity() {
         progressBar.visibility = View.VISIBLE
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.getSegnalazioniByQuartiere(quartiere)
                 progressBar.visibility = View.GONE

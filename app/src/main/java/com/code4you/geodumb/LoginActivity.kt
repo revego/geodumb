@@ -60,8 +60,6 @@ class LoginActivity : AppCompatActivity() {
         Log.d("FB_TRACE", "ClientToken: ${getString(R.string.facebook_client_token)}")
 
         super.onCreate(savedInstanceState)
-        // Check if server API is up
-        startService(Intent(this, HealthCheckService::class.java))
         setContentView(R.layout.activity_login)
 
         //Google authenication
@@ -103,8 +101,12 @@ class LoginActivity : AppCompatActivity() {
         LoginManager.getInstance().logOut()
         AccessToken.setCurrentAccessToken(null)
 
-        // Inizializza Retrofit
-        RetrofitClient.initialize(this)
+        // Retrofit è inizializzato in GeodumbApp (selezione server via OffUrl).
+        // HealthCheckService parte solo dopo l'inizializzazione.
+        lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
+            startService(Intent(this@LoginActivity, HealthCheckService::class.java))
+        }
 
         // Inizializza CallbackManager
         callbackManager = CallbackManager.Factory.create()
@@ -246,6 +248,7 @@ class LoginActivity : AppCompatActivity() {
         showLoading(true)
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 // ✅ PRIMA controlla se server è vivo
                 if (!ServerHealthChecker.isServerAlive()) {
@@ -364,6 +367,7 @@ class LoginActivity : AppCompatActivity() {
         val request = GoogleLoginRequest(google_token = token ?: "")
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 // ✅ Controllo server vivo
                 if (!ServerHealthChecker.isServerAlive()) {
@@ -444,6 +448,7 @@ class LoginActivity : AppCompatActivity() {
         val request = GoogleLoginRequest(google_token = token ?: "")
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.googleLogin(request)
                 Log.d("BACKEND_RESPONSE", "HTTP Code: ${response.code()}")
@@ -502,6 +507,7 @@ class LoginActivity : AppCompatActivity() {
         val request = GoogleLoginRequest(google_token = token ?: "")
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.googleLogin(request)
                 Log.d("BACKEND_RESPONSE", "HTTP Code: ${response.code()}")

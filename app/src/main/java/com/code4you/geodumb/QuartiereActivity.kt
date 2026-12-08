@@ -138,6 +138,7 @@ class QuartieriActivity : AppCompatActivity() {
         layoutEmpty.visibility = View.GONE
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 // 1. Chiamata per le info di base dei quartieri (coordinate, ultima data)
                 val quartieriBaseDeferred = async { RetrofitClient.apiService.getQuartieri() }
@@ -216,6 +217,7 @@ class QuartieriActivity : AppCompatActivity() {
         layoutEmpty.visibility = View.GONE
 
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.getQuartieri()
                 Log.d("API", "Chiamata a: ${RetrofitClient.apiService.getQuartieri()}")

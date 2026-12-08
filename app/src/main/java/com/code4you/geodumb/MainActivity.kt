@@ -131,12 +131,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
             startActivity(Intent(this, StatsDetailActivity::class.java))
         }
 
-        // Inizializza RetrofitClient
-        try {
-            RetrofitClient.initialize(this)
-        } catch (e: Exception) {
-            Log.d(TAG, "RetrofitClient già inizializzato")
-        }
+        // RetrofitClient è inizializzato in GeodumbApp; le chiamate API attendono awaitInitialized()
         val btnCamera = findViewById<Button>(R.id.btn_take_photo)
 
         //btnCamera.isEnabled = canSendReport()
@@ -182,7 +177,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private fun loadRateLimit() {
 
         lifecycleScope.launch {
-
+            RetrofitClient.awaitInitialized()
             try {
 
                 val response =
@@ -304,6 +299,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     private fun loadPublishedImagesCount() {
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.getMySegnalazioni()
                 if (response.isSuccessful) {
@@ -462,6 +458,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         Log.d(TAG, "Tentativo autenticazione backend con token Facebook: ${facebookToken.take(20)}...")
 
         lifecycleScope.launch(Dispatchers.IO) {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.facebookLogin(
                     FacebookLoginRequest(facebookToken)
@@ -516,6 +513,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
     }
     private fun attemptBackendAuthWithFacebookToken_(token: AccessToken) {
         GlobalScope.launch(Dispatchers.IO) {
+            RetrofitClient.awaitInitialized()
             try {
                 Log.d(TAG, "Tentativo autenticazione backend con token Facebook")
 

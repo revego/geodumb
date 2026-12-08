@@ -32,6 +32,7 @@ class StatsDetailActivity : AppCompatActivity() {
     @RequiresApi(Build.VERSION_CODES.O)
     private fun loadStats() {
         lifecycleScope.launch {
+            RetrofitClient.awaitInitialized()
             try {
                 val response = RetrofitClient.apiService.getMySegnalazioni()
                 if (response.isSuccessful) {

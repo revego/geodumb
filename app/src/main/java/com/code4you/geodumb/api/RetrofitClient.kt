@@ -4,44 +4,137 @@ import android.content.Context
 import android.util.Log
 import com.code4you.geodumb.SharedPreferencesHelper
 import com.facebook.login.BuildConfig
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
+import org.json.JSONArray
 import org.json.JSONObject
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.net.InetAddress
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 object RetrofitClient {
 
-    // Base URL del tuo server API
-    //private const val BASE_URL = "https://jsonplaceholder.typicode.com/"
-    private const val BASE_URL = "https://api.citylog.cloud/"
     private const val TAG = "RetrofitClient"
 
+    const val PRIMARY_URL = "https://api.citylog.cloud/"
+    const val SECONDARY_URL = "https://api2.citylog.cloud/"
+    private const val OFFURL_STATUS_URL =
+        "https://offurl.code4you.cloud/api/v1/services/status/?compact=true"
+    private const val OFFURL_TIMEOUT_SECONDS = 5L
+    private const val MAX_CHECK_AGE_MS = 5 * 60 * 1000L
+
+    // Server scelto per tutta la sessione (impostato una sola volta da initializeAsync)
+    @Volatile
+    private var baseUrl: String = PRIMARY_URL
+
+    @Volatile
     private var retrofit: Retrofit? = null
     private var sharedPreferencesHelper: SharedPreferencesHelper? = null
 
-    // Inizializza RetrofitClient con contesto
-    fun initialize(context: Context) {
-        if (sharedPreferencesHelper == null) {
-            sharedPreferencesHelper = SharedPreferencesHelper(context)
+    private val initMutex = Mutex()
+    private val ready = CompletableDeferred<Unit>()
+
+    /**
+     * Unico punto di inizializzazione (idempotente e thread-safe).
+     * Interroga OffUrl, sceglie il server API e costruisce Retrofit.
+     * Le chiamate successive (o concorrenti) non rifanno nulla.
+     */
+    suspend fun initializeAsync(context: Context) {
+        if (ready.isCompleted) return
+        initMutex.withLock {
+            if (ready.isCompleted) return
+            sharedPreferencesHelper = SharedPreferencesHelper(context.applicationContext)
+            baseUrl = withContext(Dispatchers.IO) { selectBaseUrl() }
+            retrofit = buildRetrofit()
+            Log.d(TAG, "RetrofitClient initialized for URL: $baseUrl")
+            ready.complete(Unit)
         }
-        getRetrofitInstance()
-        Log.d(TAG, "RetrofitClient initialized for URL: $BASE_URL")
     }
 
-    private fun getRetrofitInstance(): Retrofit {
-        if (retrofit == null) {
-            retrofit = buildRetrofit()
-        }
-        return retrofit!!
+    /** Sospende finché initializeAsync non è completata. Da chiamare prima di ogni uso delle API. */
+    suspend fun awaitInitialized() {
+        ready.await()
     }
+
+    fun isInitialized(): Boolean = ready.isCompleted
+
+    private fun selectBaseUrl(): String {
+        return try {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(OFFURL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(OFFURL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .callTimeout(OFFURL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .build()
+            val request = okhttp3.Request.Builder().url(OFFURL_STATUS_URL).build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "OffUrl HTTP ${response.code} → fallback primario")
+                    return PRIMARY_URL
+                }
+                val services = JSONArray(response.body?.string().orEmpty())
+                val now = System.currentTimeMillis()
+                when {
+                    isOnlineAndFresh(services, PRIMARY_URL, now) -> PRIMARY_URL
+                    isOnlineAndFresh(services, SECONDARY_URL, now) -> {
+                        Log.w(TAG, "Primario offline → uso il secondario")
+                        SECONDARY_URL
+                    }
+                    else -> {
+                        Log.w(TAG, "Nessun server online/recente → fallback primario")
+                        PRIMARY_URL
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "OffUrl non raggiungibile (${e.message}) → fallback primario")
+            PRIMARY_URL
+        }
+    }
+
+    private fun isOnlineAndFresh(services: JSONArray, serverUrl: String, now: Long): Boolean {
+        val host = serverUrl.removePrefix("https://").trimEnd('/')
+        for (i in 0 until services.length()) {
+            val item = services.optJSONObject(i) ?: continue
+            val matches = item.optString("name") == host ||
+                item.optString("url").trimEnd('/') == serverUrl.trimEnd('/')
+            if (!matches) continue
+            if (!item.optBoolean("status", false)) return false
+            val lastCheck = parseUtcMillis(item.optString("last_check")) ?: return false
+            return now - lastCheck <= MAX_CHECK_AGE_MS
+        }
+        return false
+    }
+
+    // Formato atteso: 2026-12-08T13:26:01.575783Z (UTC). java.time non è disponibile con minSdk 24.
+    private fun parseUtcMillis(value: String): Long? {
+        if (value.length < 19) return null
+        return try {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("UTC")
+            fmt.parse(value.substring(0, 19))?.time
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun getRetrofitInstance(): Retrofit =
+        retrofit ?: throw IllegalStateException(
+            "RetrofitClient non inizializzato: attendere RetrofitClient.awaitInitialized()"
+        )
 
     private fun buildRetrofit(): Retrofit {
         val loggingInterceptor = HttpLoggingInterceptor().apply {
@@ -127,7 +220,7 @@ object RetrofitClient {
             .build()
 
         return Retrofit.Builder()
-            .baseUrl(BASE_URL)
+            .baseUrl(baseUrl)
             .client(okHttpClient)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
@@ -218,10 +311,7 @@ object RetrofitClient {
 
     val apiService: ApiService
         get() {
-            if (retrofit == null) {
-                throw IllegalStateException("RetrofitClient must be initialized first. Call RetrofitClient.initialize(context)")
-            }
-            return retrofit!!.create(ApiService::class.java)
+            return getRetrofitInstance().create(ApiService::class.java)
         }
 
     fun <T> createService(serviceClass: Class<T>): T {
@@ -335,6 +425,6 @@ object RetrofitClient {
     }
 
     fun getBaseUrl(): String {
-        return BASE_URL
+        return baseUrl
     }
 }
