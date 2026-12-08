@@ -60,7 +60,8 @@ class MyPlacesFragment : Fragment() {
             RetrofitClient.awaitInitialized()
             if (!::apiService.isInitialized) {
                 apiService = Retrofit.Builder()
-                    .baseUrl(RetrofitClient.getBaseUrl())
+                    .baseUrl(RetrofitClient.PRIMARY_URL)  // host reale riscritto dal failover
+                    .client(RetrofitClient.createFailoverClient())
                     .addConverterFactory(GsonConverterFactory.create())
                     .build()
                     .create(ApiService::class.java)

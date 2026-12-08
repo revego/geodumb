@@ -9,7 +9,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -18,7 +25,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.io.IOException
+import java.net.ConnectException
 import java.net.InetAddress
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -35,11 +48,33 @@ object RetrofitClient {
     private const val OFFURL_STATUS_URL =
         "https://offurl.code4you.cloud/api/v1/services/status/?compact=true"
     private const val OFFURL_TIMEOUT_SECONDS = 5L
+    private const val CONNECT_TIMEOUT_SECONDS = 10L
     private const val MAX_CHECK_AGE_MS = 5 * 60 * 1000L
 
-    // Server scelto per tutta la sessione (impostato una sola volta da initializeAsync)
+    /** Server corrente + "generation": incrementata a ogni cambio, serve a evitare failover multipli. */
+    private class ServerState(val url: HttpUrl, val generation: Int)
+
     @Volatile
-    private var baseUrl: String = PRIMARY_URL
+    private var server = ServerState(PRIMARY_URL.toHttpUrl(), 0)
+
+    private val failoverLock = Any()
+    private var lastFailoverAttempt = 0L          // protetto da failoverLock
+    private const val FAILOVER_COOLDOWN_MS = 10_000L
+
+    @Volatile
+    private var unavailableNotified = false
+
+    /** Lanciata quando nessun server è utilizzabile. È una IOException: i catch esistenti la gestiscono. */
+    class ServiceUnavailableException(cause: Throwable?) :
+        IOException("Servizio temporaneamente non disponibile", cause)
+
+    private val _serviceUnavailable = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    /** Emesso UNA volta per episodio di indisponibilità (si riarma al primo successo o al cambio server). */
+    val serviceUnavailable: SharedFlow<Unit> = _serviceUnavailable.asSharedFlow()
 
     @Volatile
     private var retrofit: Retrofit? = null
@@ -58,9 +93,10 @@ object RetrofitClient {
         initMutex.withLock {
             if (ready.isCompleted) return
             sharedPreferencesHelper = SharedPreferencesHelper(context.applicationContext)
-            baseUrl = withContext(Dispatchers.IO) { selectBaseUrl() }
+            val selected = withContext(Dispatchers.IO) { selectBaseUrl() }
+            server = ServerState(selected.toHttpUrl(), 0)
             retrofit = buildRetrofit()
-            Log.d(TAG, "RetrofitClient initialized for URL: $baseUrl")
+            Log.d(TAG, "RetrofitClient initialized for URL: $selected")
             ready.complete(Unit)
         }
     }
@@ -72,36 +108,165 @@ object RetrofitClient {
 
     fun isInitialized(): Boolean = ready.isCompleted
 
-    private fun selectBaseUrl(): String {
+    /**
+     * Verifica reale della raggiungibilità. Usa lo STESSO meccanismo di failover delle API:
+     * la richiesta passa dal [failoverInterceptor], che se il server corrente non risponde
+     * interroga OffUrl, passa all'altro server e ripete la GET. Nessuna logica parallela.
+     * Client senza auth/error interceptor: un 401 non tocca la sessione.
+     * Qualsiasi risposta HTTP < 500 = raggiungibile; errori di rete, timeout e 5xx no.
+     */
+    suspend fun isServerReachable(timeoutMs: Long = 3000L): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val client = OkHttpClient.Builder()
+                .addInterceptor(silentFailoverInterceptor)
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+            val request = Request.Builder().url(PRIMARY_URL).get().build()
+            client.newCall(request).execute().use { it.code < 500 }
+        } catch (e: Exception) {
+            Log.w(TAG, "Server non raggiungibile: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Client OkHttp con solo il failover (nessun header/token), per componenti con un proprio Retrofit.
+     * Usare PRIMARY_URL come baseUrl: l'host reale è riscritto dall'interceptor.
+     */
+    fun createFailoverClient(): OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(failoverInterceptor)
+        .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    // ───────────── Failover ─────────────
+
+    // Interceptor di produzione (notifica globale) e variante per il precheck (il chiamante mostra già il suo messaggio)
+    private val failoverInterceptor = newFailoverInterceptor(notify = true)
+    private val silentFailoverInterceptor = newFailoverInterceptor(notify = false)
+
+    private fun newFailoverInterceptor(notify: Boolean) = Interceptor { chain ->
+        val original = chain.request()
+        val attempt = server
+        try {
+            val response = chain.proceed(original.withServer(attempt.url))
+            unavailableNotified = false
+            response
+        } catch (e: IOException) {
+            val switched = failover(attempt.generation, e, notify)
+            if (!switched) {
+                throw if (notify && unavailableNotified) ServiceUnavailableException(e) else e
+            }
+            if (!isSafeToRetry(original, e)) throw e
+            // Un solo retry sul nuovo server: se fallisce l'errore risale, nessun ciclo
+            chain.proceed(original.withServer(server.url))
+        }
+    }
+
+    /** Riscrive solo scheme/host/port: path, query, header e body restano identici; TLS valida il nuovo host. */
+    private fun Request.withServer(base: HttpUrl): Request {
+        if (url.host == base.host && url.scheme == base.scheme && url.port == base.port) return this
+        val newUrl = url.newBuilder().scheme(base.scheme).host(base.host).port(base.port).build()
+        return newBuilder().url(newUrl).build()
+    }
+
+    /** GET/HEAD: sempre ripetibili. Altri metodi: solo se è certo che la richiesta non sia stata inviata. */
+    private fun isSafeToRetry(request: Request, e: IOException): Boolean =
+        request.method == "GET" || request.method == "HEAD" || isPreSendFailure(e)
+
+    /**
+     * OkHttp (retryOnConnectionFailure) può aver già ritentato internamente: i fallimenti precedenti
+     * arrivano come `suppressed`. Se uno qualsiasi non è un errore di sola connessione, la richiesta
+     * potrebbe essere stata inviata → niente certezza → niente retry.
+     */
+    private fun isPreSendFailure(e: IOException): Boolean =
+        isConnectPhaseError(e) &&
+            e.suppressed.all { it is IOException && isConnectPhaseError(it) }
+
+    private fun isConnectPhaseError(e: Throwable): Boolean =
+        e is ConnectException ||
+            e is UnknownHostException ||
+            e is NoRouteToHostException ||
+            e is SSLHandshakeException ||
+            (e is SocketTimeoutException && e.message?.contains("connect", ignoreCase = true) == true)
+
+    /**
+     * Failover single-flight. Restituisce true se esiste (o è già stato impostato da un'altra richiesta)
+     * un server diverso su cui riprovare, false altrimenti.
+     */
+    private fun failover(failedGeneration: Int, error: IOException, notify: Boolean): Boolean = synchronized(failoverLock) {
+        if (server.generation != failedGeneration) return true      // già cambiato da un'altra richiesta
+        val now = System.currentTimeMillis()
+        if (now - lastFailoverAttempt < FAILOVER_COOLDOWN_MS) return false  // niente raffiche / ping-pong
+        lastFailoverAttempt = now
+
+        val failedUrl = server.url.toString()
+        val other = if (failedUrl == PRIMARY_URL) SECONDARY_URL else PRIMARY_URL
+        val services = fetchServices()
+
+        val target: String? = when {
+            // OffUrl non risponde: unico fallback ammesso è il primario
+            services == null -> if (other == PRIMARY_URL) PRIMARY_URL else null
+            isOnlineAndFresh(services, other, now) -> other
+            else -> null
+        }
+
+        if (target != null) {
+            Log.w(TAG, "Failover: $failedUrl → $target")
+            server = ServerState(target.toHttpUrl(), failedGeneration + 1)
+            unavailableNotified = false
+            return true
+        }
+
+        // Nessun target: notifica solo se anche il corrente è OFF per OffUrl, oppure se l'errore è di
+        // connessione (il server non accetta connessioni). Un singolo timeout in lettura non basta.
+        val currentOff = services != null && !isOnlineAndFresh(services, failedUrl, now)
+        if (notify && (currentOff || isPreSendFailure(error)) && !unavailableNotified) {
+            unavailableNotified = true
+            _serviceUnavailable.tryEmit(Unit)
+            Log.w(TAG, "Nessun server API disponibile")
+        }
+        false
+    }
+
+    /** Stato dei servizi da OffUrl, null se non raggiungibile o risposta non valida. */
+    private fun fetchServices(): JSONArray? {
         return try {
             val client = OkHttpClient.Builder()
                 .connectTimeout(OFFURL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .readTimeout(OFFURL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .callTimeout(OFFURL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .build()
-            val request = okhttp3.Request.Builder().url(OFFURL_STATUS_URL).build()
+            val request = Request.Builder().url(OFFURL_STATUS_URL).build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    Log.w(TAG, "OffUrl HTTP ${response.code} → fallback primario")
-                    return PRIMARY_URL
-                }
-                val services = JSONArray(response.body?.string().orEmpty())
-                val now = System.currentTimeMillis()
-                when {
-                    isOnlineAndFresh(services, PRIMARY_URL, now) -> PRIMARY_URL
-                    isOnlineAndFresh(services, SECONDARY_URL, now) -> {
-                        Log.w(TAG, "Primario offline → uso il secondario")
-                        SECONDARY_URL
-                    }
-                    else -> {
-                        Log.w(TAG, "Nessun server online/recente → fallback primario")
-                        PRIMARY_URL
-                    }
+                    Log.w(TAG, "OffUrl HTTP ${response.code}")
+                    null
+                } else {
+                    JSONArray(response.body?.string().orEmpty())
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "OffUrl non raggiungibile (${e.message}) → fallback primario")
-            PRIMARY_URL
+            Log.w(TAG, "OffUrl non raggiungibile (${e.message})")
+            null
+        }
+    }
+
+    private fun selectBaseUrl(): String {
+        val services = fetchServices() ?: return PRIMARY_URL.also { Log.w(TAG, "→ fallback primario") }
+        val now = System.currentTimeMillis()
+        return when {
+            isOnlineAndFresh(services, PRIMARY_URL, now) -> PRIMARY_URL
+            isOnlineAndFresh(services, SECONDARY_URL, now) -> {
+                Log.w(TAG, "Primario offline → uso il secondario")
+                SECONDARY_URL
+            }
+            else -> {
+                Log.w(TAG, "Nessun server online/recente → fallback primario")
+                PRIMARY_URL
+            }
         }
     }
 
@@ -209,18 +374,19 @@ object RetrofitClient {
                     return Dns.SYSTEM.lookup(hostname)  // usa sempre il DNS del sistema
                 }
             })
-            .addInterceptor(urlLogger)  // ← mettilo PRIMA degli altri
+            .addInterceptor(failoverInterceptor)  // PRIMO: riscrive l'host e gestisce il failover
+            .addInterceptor(urlLogger)
             .addInterceptor(loggingInterceptor)
             .addInterceptor(authInterceptor) //gestisce l'aggiunta del token JWT
             .addInterceptor(errorInterceptor)
-            .connectTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)  // ← aggiungi anche questo
             .build()
 
         return Retrofit.Builder()
-            .baseUrl(baseUrl)
+            .baseUrl(PRIMARY_URL)  // host reale riscritto da failoverInterceptor
             .client(okHttpClient)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
@@ -425,6 +591,6 @@ object RetrofitClient {
     }
 
     fun getBaseUrl(): String {
-        return baseUrl
+        return server.url.toString()
     }
 }

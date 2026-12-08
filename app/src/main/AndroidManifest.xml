@@ -60,21 +60,21 @@
             android:name=".StatsDetailActivity"
             android:parentActivityName=".MainActivity" />
 
-        <!-- MainActivity: Filtro di avvio dell'app -->
+        <!-- MainActivity: aperta solo da LoginActivity dopo l'autenticazione -->
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="false" />
+
+        <!-- LoginActivity: punto di ingresso dell'app -->
+        <activity
+            android:name=".LoginActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Geodumb">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- LoginActivity: Non è più l'attività di lancio -->
-        <activity
-            android:name=".LoginActivity"
-            android:exported="true"
-            android:theme="@style/Theme.Geodumb"/>
 
         <!-- Altre attività -->
         <activity

@@ -92,8 +92,18 @@ class LoginActivity : AppCompatActivity() {
         Log.d("BTN_STATE", "enabled=${googleButton.isEnabled} clickable=${googleButton.isClickable}")
 
         googleButton.setOnClickListener {
-            val signInIntent = googleSignInClient.signInIntent
-            startActivityForResult(signInIntent, RC_SIGN_IN)
+            if (checkingServer) return@setOnClickListener
+            checkingServer = true
+            lifecycleScope.launch {
+                try {
+                    // Verifica reale del server prima di avviare il login Google
+                    if (ensureServerReachable()) {
+                        startActivityForResult(googleSignInClient.signInIntent, RC_SIGN_IN)
+                    }
+                } finally {
+                    checkingServer = false
+                }
+            }
         }
 
 
@@ -238,6 +248,19 @@ class LoginActivity : AppCompatActivity() {
         }
     }
 
+    private var checkingServer = false
+
+    /**
+     * Attende l'init di Retrofit e verifica che il server API selezionato risponda davvero.
+     * Se non risponde mostra il messaggio e restituisce false. Non tocca token né sessione.
+     */
+    private suspend fun ensureServerReachable(): Boolean {
+        RetrofitClient.awaitInitialized()
+        if (RetrofitClient.isServerReachable()) return true
+        Toast.makeText(this, "Servizio temporaneamente non disponibile", Toast.LENGTH_LONG).show()
+        return false
+    }
+
     private fun handleFacebookAccessToken(token: AccessToken) {
         val facebookToken = token.token
         if (facebookToken == "ACCESS_TOKEN_REMOVED") {
@@ -250,16 +273,9 @@ class LoginActivity : AppCompatActivity() {
         lifecycleScope.launch {
             RetrofitClient.awaitInitialized()
             try {
-                // ✅ PRIMA controlla se server è vivo
-                if (!ServerHealthChecker.isServerAlive()) {
-                    // Server down → usa cache
-                    val cached = getCachedSession()
-                    if (cached != null) {
-                        Toast.makeText(this@LoginActivity, "Login offline", Toast.LENGTH_SHORT).show()
-                        goToMainActivity()
-                    } else {
-                        Toast.makeText(this@LoginActivity, "Servizio momentaneamente non disponibile", Toast.LENGTH_SHORT).show()
-                    }
+                // ✅ PRIMA verifica reale della raggiungibilità del server
+                if (!ensureServerReachable()) {
+                    LoginManager.getInstance().logOut()  // solo sessione Facebook SDK, nessun token app toccato
                     showLoading(false)
                     return@launch
                 }
@@ -369,17 +385,8 @@ class LoginActivity : AppCompatActivity() {
         lifecycleScope.launch {
             RetrofitClient.awaitInitialized()
             try {
-                // ✅ Controllo server vivo
-                if (!ServerHealthChecker.isServerAlive()) {
-                    val cached = getCachedSession()
-                    if (cached != null) {
-                        Toast.makeText(this@LoginActivity, "Login offline", Toast.LENGTH_SHORT).show()
-                        goToMainActivity()
-                    } else {
-                        Toast.makeText(this@LoginActivity, "Servizio momentaneamente non disponibile", Toast.LENGTH_SHORT).show()
-                    }
-                    return@launch
-                }
+                // ✅ Verifica reale della raggiungibilità del server
+                if (!ensureServerReachable()) return@launch
 
                 // ✅ Chiamata backend
                 val response = RetrofitClient.apiService.googleLogin(request)
